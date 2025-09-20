@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="ar">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>محول ذكي → غرز → DST (تجريبي متقدّم)</title>
+<style>
+  body{font-family:system-ui,Arial;direction:rtl;padding:12px;background:#fff}
+  h1{font-size:20px;margin-bottom:10px}
+  .row{margin:8px 0}
+  label{display:block;margin-bottom:6px}
+  input,button,select{padding:8px;font-size:14px}
+  canvas,img{max-width:100%;border:1px solid #ddd;background:#fff}
+  #previewWrap{display:flex;gap:10px;flex-wrap:wrap}
+  .box{flex:1;min-width:220px}
+  #log{white-space:pre-wrap;background:#f7f7fb;border:1px solid #eee;padding:8px;height:220px;overflow:auto}
+</style>
+</head>
+<body>
+  <h1>محول ذكي → شبكة غرز → DST (تجريبي متقدّم)</h1>
+
+  <div class="row">
+    <label>اختر صورة (JPG/PNG)</label>
+    <input id="file" type="file" accept="image/*"/>
+  </div>
+
+  <div class="row">
+    <label>حجم الخلية (كل خلية = غرزة)</label>
+    <input id="cell" type="number" value="6" min="2" max="40"/>
+  </div>
+
+  <div class="row">
+    <label>عتبة التحويل إلى أسود/أبيض (0-255)</label>
+    <input id="th" type="number" value="140" min="0" max="255"/>
+  </div>
+
+  <div class="row">
+    <label>قيمة المسافة لاعتبار مجموعات قريبة (px) — كلما زاد تقلّ القفزات</label>
+    <input id="clusterDist" type="number" value="12" min="2" max="200"/>
+  </div>
+
+  <div class="row">
+    <button id="make">🔧 توليد المخطط + DST متقدّم</button>
+    <button id="downloadDst" style="display:none">⬇️ تنزيل DST</button>
+    <button id="downloadSvg" style="display:none">⬇️ تنزيل SVG</button>
+  </div>
+
+  <div id="previewWrap">
+    <div class="box">
+      <strong>الصورة الأصلية</strong><br>
+      <img id="orig" alt="original"/>
+    </div>
+    <div class="box">
+      <strong>معاينة المخطط (SVG)</strong><br>
+      <div id="svgPreview"></div>
+    </div>
+    <div class="box">
+      <strong>سجل العمليات</strong><br>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <canvas id="work" style="display:none"></canvas>
+
+<script>
+/*
+تصميم الخوارزميّة (مقاربة عملية):
+1. نقرأ الصورة ونحوّلها إلى شبكة ثنائية (0/1) حسب cellSize وthreshold.
+2. نكوّن قائمة نقاط الغرز (مراكز الخلايا السوداء).
+3. نجمّع النقاط إلى مجموعات/عنقود (connected components) اعتمادًا على مسافة اقتران (clusterDist) — كل مجموعة ستُطرز متتالية لتقليل القفز.
+4. داخل كل مجموعة نرتّب النقاط بطريقة greedy nearest-neighbor (اختيار أقرب نقطة غير مزروعة).
+5. ننتج تسلسل دلتا (dx,dy) بين النقاط، ونصنّف كل دلتا إمّا "غرزة عادية" (flag = 0x00) أو "قفزة/jump" (flag = 0x01) إذا كانت المسافة > jumpThreshold.
+6. نبني ملف DST مبسّط: header 512 بايت، ثم لكل دلتا ثلاث بايت: bdx, bdy, flags. وأخيرًا نهاية F3.
+-- ملاحظة هامة: نستخدم تنسيق مبسّط (3 بايت لكل أمر) لتسهيل التجربة، وقد يحتاج تعديل ليتوافق مع بعض الماكينات.
+*/
+
+const fileInput = document.getElementById('file');
+const cellInput = document.getElementById('cell');
+const thInput = document.getElementById('th');
+const clusterInput = document.getElementById('clusterDist');
+const makeBtn = document.getElementById('make');
+const downloadDstBtn = document.getElementById('downloadDst');
+const downloadSvgBtn = document.getElementById('downloadSvg');
+const origImg = document.getElementById('orig');
+const svgPreviewDiv = document.getElementById('svgPreview');
+const logEl = document.getElementById('log');
+const canvas = document.getElementById('work');
+const ctx = canvas.getContext('2d');
+
+let lastDstBlob = null, lastSvgBlob = null;
+
+function log(msg){ logEl.textContent += msg + "\\n"; logEl.scrollTop = logEl.scrollHeight; }
+
+function readImageAsImg(file){
+  return new Promise((res,rej)=>{
+    const fr = new FileReader();
+    fr.onload = e=>{
+      const img = new Image();
+      img.onload = ()=>res(img);
+      img.onerror = rej;
+      img.src = e.target.result;
+    };
+    fr.onerror = rej;
+    fr.readAsDataURL(file);
+  });
+}
+
+// 1) image -> grid
+function imageToGrid(img, cellSize, threshold){
+  const maxDim = 1000;
+  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+  let w = Math.max(1, Math.round(img.width * scale));
+  let h = Math.max(1, Math.round(img.height * scale));
+  // force multiples of cellSize
+  w = Math.floor(w / cellSize) * cellSize || cellSize;
+  h = Math.floor(h / cellSize) * cellSize || cellSize;
+
+  canvas.width = w; canvas.height = h;
+  ctx.clearRect(0,0,w,h); ctx.drawImage(img,0,0,w,h);
+  const data = ctx.getImageData(0,0,w,h).data;
+  const cols = w / cellSize, rows = h / cellSize;
+  const grid = Array.from({length:rows}, ()=> new Array(cols).fill(0));
+  for(let ry=0; ry<rows; ry++){
+    for(let rx=0; rx<cols; rx++){
+      const sx = Math.floor((rx+0.5)*cellSize);
+      const sy = Math.floor((ry+0.5)*cellSize);
+      const i = (sy*w + sx)*4;
+      const r = data[i], g = data[i+1], b = data[i+2];
+      const gray = 0.299*r + 0.587*g + 0.114*b;
+      grid[ry][rx] = (gray < threshold) ? 1 : 0;
+    }
+  }
+  return {grid, cols, rows, w, h};
+}
+
+// 2) grid -> list points
+function gridToPoints(gridObj, cellSize){
+  const {grid, cols, rows} = gridObj;
+  const pts = [];
+  for(let y=0;y<rows;y++){
+    for(let x=0;x<cols;x++){
+      if(grid[y][x]){
+        const px = x*cellSize + Math.floor(cellSize/2);
+        const py = y*cellSize + Math.floor(cellSize/2);
+        pts.push({x:px, y:py, gx:x, gy:y});
+      }
+    }
+  }
+  return pts;
+}
+
+// distance
+function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
+
+// 3) cluster points by proximity (simple agglomerative): group points within clusterDist
+function clusterPoints(points, clusterDist){
+  const clusters = [];
+  const used = new Array(points.length).fill(false);
+  for(let i=0;i<points.length;i++){
+    if(used[i]) continue;
+    const c = [points[i]]; used[i]=true;
+    // BFS expand
+    for(let j=0;j<c.length;j++){
+      const p = c[j];
+      for(let k=0;k<points.length;k++){
+        if(used[k]) continue;
+        if(Math.hypot(p.x - points[k].x, p.y - points[k].y) <= clusterDist){
+          used[k] = true;
+          c.push(points[k]);
+        }
+      }
+    }
+    clusters.push(c);
+  }
+  return clusters;
+}
+
+// 4) order points inside cluster with greedy nearest neighbor
+function orderClusterGreedy(cluster){
+  if(cluster.length===0) return [];
+  const ordered = [];
+  const used = new Array(cluster.length).fill(false);
+  // start at centroid (or first)
+  let idx = 0;
+  // find centroid index
+  let cx = 0, cy = 0;
+  cluster.forEach(p=>{cx+=p.x; cy+=p.y});
+  cx /= cluster.length; cy /= cluster.length;
+  let best = 0; let bestd = Infinity;
+  for(let i=0;i<cluster.length;i++){
+    const d = Math.hypot(cluster[i].x - cx, cluster[i].y - cy);
+    if(d < bestd){ bestd = d; best = i; }
+  }
+  idx = best;
+  used[idx] = true;
+  ordered.push(cluster[idx]);
+  // greedy
+  for(let step=1; step<cluster.length; step++){
+    let last = ordered[ordered.length-1];
+    let bi = -1, bd = Infinity;
+    for(let j=0;j<cluster.length;j++){
+      if(used[j]) continue;
+      const d = Math.hypot(cluster[j].x - last.x, cluster[j].y - last.y);
+      if(d < bd){ bd = d; bi = j; }
+    }
+    if(bi === -1) break;
+    used[bi] = true;
+    ordered.push(cluster[bi]);
+  }
+  return ordered;
+}
+
+// 5) combine clusters: order clusters by nearest distance between cluster centroids (greedy)
+function orderClustersByProximity(clusters){
+  const centroids = clusters.map(c=>{
+    const s = c.reduce((a,p)=>({x:a.x+p.x,y:a.y+p.y}), {x:0,y:0});
+    return {x: s.x / c.length, y: s.y / c.length};
+  });
+  const used = new Array(clusters.length).fill(false);
+  const order = [];
+  // start from largest cluster
+  let start = 0;
+  let maxlen = -1;
+  for(let i=0;i<clusters.length;i++){ if(clusters[i].length > maxlen){ maxlen = clusters[i].length; start = i; } }
+  used[start] = true; order.push(start);
+  for(let step=1; step<clusters.length; step++){
+    let lastIdx = order[order.length-1];
+    let bi=-1, bd=Infinity;
+    for(let j=0;j<clusters.length;j++){
+      if(used[j]) continue;
+      const d = Math.hypot(centroids[j].x - centroids[lastIdx].x, centroids[j].y - centroids[lastIdx].y);
+      if(d < bd){ bd = d; bi = j; }
+    }
+    if(bi === -1) break;
+    used[bi] = true;
+    order.push(bi);
+  }
+  // produce ordered list-of-points (flatten clusters in that order)
+  const flat = [];
+  for(const idx of order){
+    flat.push(...clusters[idx]);
+  }
+  return flat;
+}
+
+// 6) compute deltas and mark jumps
+function produceDeltasFromOrderedPoints(points, jumpThreshold){
+  const deltas = [];
+  if(points.length===0) return deltas;
+  // start from origin (0,0) -> move to first point (considered as jump)
+  let prev = {x:0, y:0};
+  for(let i=0;i<points.length;i++){
+    const p = points[i];
+    let dx = Math.round(p.x - prev.x);
+    let dy = Math.round(p.y - prev.y);
+    const distance = Math.hypot(dx,dy);
+    const isJump = (distance > jumpThreshold);
+    // if delta too large for a single byte (-127..127), split into steps
+    let remX = dx, remY = dy;
+    while(Math.abs(remX) > 127 || Math.abs(remY) > 127){
+      const stepX = Math.max(-127, Math.min(127, remX));
+      const stepY = Math.max(-127, Math.min(127, remY));
+      // when splitting, treat intermediate as jump=0 (stitch movement) — here keep flag 0 if original wasn't a jump
+      deltas.push({dx: stepX, dy: stepY, flag: isJump ? 0x01 : 0x00});
+      remX -= stepX; remY -= stepY;
+    }
+    deltas.push({dx: remX, dy: remY, flag: isJump ? 0x01 : 0x00});
+    prev = {x: p.x, y: p.y};
+  }
+  return deltas;
+}
+
+// build DST-like Uint8Array (simple 3-byte records)
+// flag: 0x00 = stitch, 0x01 = jump
+function buildDstArray(deltas){
+  const header = new Uint8Array(512);
+  const name = "LA:WEB_ADV\\n";
+  for(let i=0;i<name.length && i<512;i++) header[i] = name.charCodeAt(i);
+  const body = [];
+  for(const d of deltas){
+    const b1 = (d.dx & 0xFF);
+    const b2 = (d.dy & 0xFF);
+    const b3 = (d.flag & 0xFF);
+    body.push(b1,b2,b3);
+  }
+  // end code (same as earlier)
+  body.push(0x00,0x00,0xF3);
+  const arr = new Uint8Array(header.length + body.length);
+  arr.set(header,0);
+  arr.set(new Uint8Array(body), header.length);
+  return arr;
+}
+
+function gridToSVGVisual(gridObj, cellSize){
+  const {grid, cols, rows, w, h} = gridObj;
+  let svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'>\n<rect width='100%' height='100%' fill='white'/>`;
+  for(let y=0;y<rows;y++){
+    for(let x=0;x<cols;x++){
+      if(grid[y][x]){
+        const cx = x*cellSize;
+        const cy = y*cellSize;
+        svg += `<rect x='${cx}' y='${cy}' width='${cellSize}' height='${cellSize}' fill='black' />\n`;
+      }
+    }
+  }
+  svg += `</svg>`;
+  return svg;
+}
+
+// main process
+makeBtn.addEventListener('click', async ()=>{
+  logEl.textContent = "";
+  const f = fileInput.files[0];
+  if(!f){ alert("اختر صورة أولاً"); return; }
+  try{
+    log("1) قراءة الصورة...");
+    const img = await readImageAsImg(f);
+    origImg.src = img.src;
+
+    const cellSize = Math.max(2, parseInt(cellInput.value) || 6);
+    const threshold = Math.max(0, Math.min(255, parseInt(thInput.value) || 140));
+    const clusterDist = Math.max(2, parseInt(clusterInput.value) || Math.floor(cellSize*2));
+    const jumpThreshold = Math.max(5, Math.floor(cellSize * 3)); // مسافة يعتبرها قفزة
+    log(`الإعدادات: cellSize=${cellSize}, threshold=${threshold}, clusterDist=${clusterDist}, jumpThreshold=${jumpThreshold}`);
+
+    log("2) إنشاء الشبكة (grid)...");
+    const gridObj = imageToGrid(img, cellSize, threshold);
+
+    log("3) استخراج النقاط (مراكز الخلايا السوداء)...");
+    const points = gridToPoints(gridObj, cellSize);
+    log(`   نقاط غرز مكتشفة: ${points.length}`);
+
+    if(points.length === 0){
+      log("لا توجد نقاط غرز — جرّب تقليل cellSize أو زيادة threshold.");
+      return;
+    }
+
+    log("4) تجميع النقاط إلى عناقيد قريبة لتقليل القفزات...");
+    const clusters = clusterPoints(points, clusterDist);
+    log(`   عدد العناقيد: ${clusters.length} (أكبرها حجم ${Math.max(...clusters.map(c=>c.length))})`);
+
+    log("5) ترتيب كل عنقود بطريقة greedy (أقرب جار)...");
+    const orderedClusters = clusters.map(c => orderClusterGreedy(c));
+    log("6) ترتيب العناقيد نفسها حسب القرب ثم تسطيحها...");
+    const orderedPoints = orderClustersByProximity(orderedClusters);
+    log(`   نقاط مرتبة نهائياً: ${orderedPoints.length}`);
+
+    log("7) تحويل النقاط إلى دلتا مع تمييز القفزات (jump)...");
+    const deltas = produceDeltasFromOrderedPoints(orderedPoints, jumpThreshold);
+    log(`   دلتا/أوامر إنتاجت: ${deltas.length}`);
+
+    log("8) بناء مصفوفة DST (مبسطة)...");
+    const dstArr = buildDstArray(deltas);
+
+    lastDstBlob = new Blob([dstArr], {type: 'application/octet-stream'});
+    downloadDstBtn.style.display = 'inline-block';
+    downloadDstBtn.onclick = ()=>{
+      const url = URL.createObjectURL(lastDstBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = f.name.replace(/\\.[^.]+$/, '') + ".dst";
+      document.body.appendChild(a);
+      a.click();
+      URL.revokeObjectURL(url);
+      a.remove();
+    };
+
+    log("9) بناء SVG معاينة من الشبكة...");
+    const svgText = gridToSVGVisual(gridObj, cellSize);
+    lastSvgBlob = new Blob([svgText], {type: 'image/svg+xml'});
+    downloadSvgBtn.style.display = 'inline-block';
+    downloadSvgBtn.onclick = ()=>{
+      const url = URL.createObjectURL(lastSvgBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = f.name.replace(/\\.[^.]+$/, '') + ".svg";
+      document.body.appendChild(a);
+      a.click();
+      URL.revokeObjectURL(url);
+      a.remove();
+    };
+
+    // show svg preview
+    svgPreviewDiv.innerHTML = "";
+    const svgURL = URL.createObjectURL(lastSvgBlob);
+    const imgSvg = document.createElement('img');
+    imgSvg.src = svgURL;
+    svgPreviewDiv.appendChild(imgSvg);
+
+    log("\\n✅ انتهى: يمكنك تنزيل ملف DST التجريبي وفتحه بمحرّر DST أو تجربته على الماكينة. \\nمهم: إذا لم تعمل بعض الماكينات، الجرّب تحويل الـSVG عبر Ink/Stitch أو pyembroidery للحصول على ملف DST احترافي.");
+
+  }catch(err){
+    console.error(err);
+    alert("خطأ: " + (err.message||err));
+    log("خطأ: " + (err.message||err));
+  }
+});
+</script>
+</body>
+</html>
